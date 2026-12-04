@@ -376,20 +376,19 @@ class ViTMAE3D(nn.Module):
     def _mirror_refs(
         self, images: Tensor, mask: Tensor, spacing: tuple[float, float, float] = (1.0, 1.0, 1.0)
     ) -> tuple[Tensor | None, Tensor | None, Tensor]:
-        flipped = images.flip(1)
+        # run sequential fp16 pooling (no 2x stacked fp32 copy) and bool mask to keep peak VRAM small
+        flipped = images.flip(1).to(torch.float16 if images.is_cuda else images.dtype)
         ks = tuple(max(1, 2 * round(2.0 / s) + 1) for s in spacing)
         pad = tuple(k // 2 for k in ks)
         mref, mref_lo = None, None
-        if self.level_mirror and self.level_mirror_dark:
-            both = F.max_pool3d(
-                torch.stack([flipped, -flipped], dim=1), kernel_size=ks, stride=1, padding=pad
-            )
-            mref, mref_lo = both[:, 0], -both[:, 1]
-        elif self.level_mirror:
+        if self.level_mirror:
             mref = F.max_pool3d(flipped.unsqueeze(1), kernel_size=ks, stride=1, padding=pad).squeeze(1)
-        elif self.level_mirror_dark:
-            mref_lo = -F.max_pool3d((-flipped).unsqueeze(1), kernel_size=ks, stride=1, padding=pad).squeeze(1)
-        return mref, mref_lo, mask * mask.flip(1)
+        if self.level_mirror_dark:
+            flipped.neg_()
+            mref_lo = F.max_pool3d(flipped.unsqueeze(1), kernel_size=ks, stride=1, padding=pad).squeeze(1).neg_()
+        del flipped
+        mmsk = (mask > 0.5) & (mask.flip(1) > 0.5)
+        return mref, mref_lo, mmsk
 
     def _level_targets(self, vx3: Tensor, vm3: Tensor, w_sub: Tensor) -> Tensor:
         thr = self.level_thresholds.view(1, -1, 1, 1, 1)
@@ -761,6 +760,7 @@ class ViTMAE3D(nn.Module):
                         t_mir, mw = self._mirror_targets(vx3, mm, mr, ml)
                         t_mir_list.append(t_mir.to(tdt))
                         mir_w_list.append(mw.to(tdt))
+                    del mref_b, mref_lo_b, mmsk_b
 
                     if self.lesion_head is not None:
                         if les_b is not None:
@@ -771,6 +771,7 @@ class ViTMAE3D(nn.Module):
                         les_w = torch.zeros_like(w_sub.unsqueeze(1)) if patho_i else w_sub.unsqueeze(1)
                         t_les_list.append(t_les.to(tdt))
                         les_w_list.append(les_w.to(tdt))
+                    del les_b
 
                     if want_xmod:
                         xw_i, rt_i, rch_i, dt_i, dch_i, dmask_i = self._xmod_targets(
@@ -783,6 +784,9 @@ class ViTMAE3D(nn.Module):
                         dt_list.append(dt_i)
                         dch_list.append(dch_i)
                         dmask_list.append(dmask_i)
+                else:
+                    del mref_b, mref_lo_b, mmsk_b, les_b
+                del img, msk, img_b, msk_b, img_clean
 
             vp_g, vm_g = torch.cat(g_vp, dim=0), torch.cat(g_vm, dim=0)
             tp_g, tm_g = torch.cat(g_tp, dim=0), torch.cat(g_tm, dim=0)

@@ -444,9 +444,9 @@ def train(
         sys.setswitchinterval(0.001)
     cur_transform = batch_transform
 
-    def wrap_loader(loader, transform_fn):
-        if prep_threads > 0:
-            return misc.prep_thread(loader, transform_fn, device, num_threads=prep_threads)
+    def wrap_loader(loader, transform_fn, n_threads: int = prep_threads):
+        if n_threads > 0:
+            return misc.prep_thread(loader, transform_fn, device, num_threads=n_threads)
         return iter(loader)
 
     loader_iter = wrap_loader(data_loader, cur_transform)
@@ -579,7 +579,8 @@ def train(
                 num_visible=cur_nv,
                 num_predict=cur_np,
             )
-            loader_iter = wrap_loader(build_loader(cur_bs, images_seen), cur_transform)
+            # Phase 2 is compute-bound (bs=12, ~0.4 s/step); 1 prep thread avoids 3x concurrent GPU prep VRAM
+            loader_iter = wrap_loader(build_loader(cur_bs, images_seen), cur_transform, n_threads=min(prep_threads, 1))
             logger.info(
                 f"late_stage switch at step {step} ({wall_time / 60:.1f} min): "
                 f"token_mm={cur_token_mm}, bs={cur_bs}, nv={cur_nv}, np={cur_np}{mem_msg}"

@@ -512,6 +512,45 @@ def _gaussian_smooth_cached(image: Tensor, sigmas: list[float]) -> Tensor:
     return image
 
 
+def _cap_native_voxels(
+    img: Tensor,
+    msk: Tensor,
+    sp: tuple[float, float, float],
+    ras_aff: np.ndarray | None,
+    centers: list[tuple[int, int, int]],
+    grid_size: tuple[int, int, int],
+    max_vox: int = 72_000_000,
+) -> tuple[Tensor, Tensor, tuple[float, float, float], np.ndarray | None, list[tuple[int, int, int]], bool]:
+    """Integer-coarsen ultra-high-res (<0.5 mm 3D) scans so no native box exceeds max_vox (~275 MB fp32)."""
+    stride = [1, 1, 1]
+    eff = list(sp)
+    while math.prod(math.ceil(mm / s) for mm, s in zip(grid_size, eff)) > max_vox:
+        ax = min(range(3), key=lambda a: eff[a])
+        if img.shape[ax] // (stride[ax] * 2) < 4:
+            break
+        stride[ax] *= 2
+        eff[ax] = sp[ax] * stride[ax]
+    if stride == [1, 1, 1]:
+        return img, msk, sp, ras_aff, centers, False
+    st = tuple(stride)
+    m_avg = F.avg_pool3d(msk.float()[None, None], st, st)[0, 0]
+    v_avg = F.avg_pool3d(img[None, None], st, st)[0, 0]
+    new_msk = m_avg >= 0.5
+    new_img = torch.where(new_msk, v_avg / m_avg.clamp_min(1e-6), 0.0)
+    new_sp = tuple(round(s * k, 4) for s, k in zip(sp, st))
+    new_aff = None
+    if ras_aff is not None:
+        sub = np.diag([float(st[0]), float(st[1]), float(st[2]), 1.0])
+        sub[:3, 3] = [(k - 1) * 0.5 for k in st]
+        new_aff = ras_aff @ sub
+    nx, ny, nz = new_img.shape
+    new_centers = [
+        (min(nx - 1, cx // st[0]), min(ny - 1, cy // st[1]), min(nz - 1, cz // st[2]))
+        for cx, cy, cz in centers
+    ]
+    return new_img, new_msk, new_sp, new_aff, new_centers, True
+
+
 def make_batch_transform(
     args: DictConfig,
     model: nn.Module,
@@ -551,18 +590,34 @@ def make_batch_transform(
             flags = (torch.arange(runs.shape[0], device=dev) - rstart[rseg]) % 2 == 1
             mask_flat = torch.repeat_interleave(flags, runs, output_size=sum(vox))
             img_flat = values.new_zeros(mask_flat.shape).masked_scatter_(mask_flat, values)
+            has_aff = "ras_aff" in samples[0]
             imgs, msks, sps, centers_ras = [], [], [], []
+            ras_affs = [] if has_aff else None
+            capped_flags = []
             for img_v, msk_v, sh, s in zip(img_flat.split(vox), mask_flat.split(vox), shapes, samples):
                 img, msk = img_v.view(sh), msk_v.view(sh)
                 flip_axes, order = s["orientation"]
                 if flip_axes:
                     img, msk = img.flip(flip_axes), msk.flip(flip_axes)
-                imgs.append(img.permute(order))
-                msks.append(msk.permute(order))
-                sps.append(s["spacing"])
-                centers_ras.append(s.get("centers_ras", []))
+                img, msk = img.permute(order), msk.permute(order)
+                img, msk, sp, aff, cen, was_capped = _cap_native_voxels(
+                    img, msk, s["spacing"], s["ras_aff"] if has_aff else None, s.get("centers_ras", []), grid_size
+                )
+                imgs.append(img)
+                msks.append(msk)
+                sps.append(sp)
+                centers_ras.append(cen)
+                if has_aff:
+                    ras_affs.append(aff)
+                capped_flags.append(was_capped)
+            if any(capped_flags):
+                # release the oversized flat batch buffer by detaching views of the small scans
+                for k, was_capped in enumerate(capped_flags):
+                    if not was_capped:
+                        imgs[k] = imgs[k].clone()
+                        msks[k] = msks[k].clone()
+            del img_flat, mask_flat, values, parts, seg, runs, rseg
             is_patho_list = [bool(s.get("is_patho", False)) for s in samples] if "is_patho" in samples[0] else None
-            ras_affs = [s["ras_aff"] for s in samples] if "ras_aff" in samples[0] else None
             sess_list = [int(s["sess_id"]) for s in samples] if "sess_id" in samples[0] else None
             tag_list = [int(s["mod_tag"]) for s in samples] if "mod_tag" in samples[0] else None
             tokens = model.prepare_tokens_native(
@@ -587,7 +642,9 @@ def make_batch_transform(
         if "size" not in batch[0]:
             batch = plan_batch(batch, target_spacing=target_spacing, clip_quantiles=clip_quantiles)
         if bool(args.get("native", False)):
+            has_aff = "ras_aff" in batch[0]
             imgs, msks, sps, lims, centers_ras, nstats = [], [], [], [], [], []
+            ras_affs = [] if has_aff else None
             for s in batch:
                 values = s["values"].float() * s["scale"]
                 clip = s.get("clip")
@@ -615,12 +672,16 @@ def make_batch_transform(
                 if flip_axes:
                     image, mask = image.flip(flip_axes), mask.flip(flip_axes)
                 image, mask = image.permute(order), mask.permute(order)
+                image, mask, sp, aff, cen, _ = _cap_native_voxels(
+                    image, mask, s["spacing"], s["ras_aff"] if has_aff else None, s.get("centers_ras", []), grid_size
+                )
                 imgs.append(image)
                 msks.append(mask)
-                sps.append(s["spacing"])
-                centers_ras.append(s.get("centers_ras", []))
+                sps.append(sp)
+                centers_ras.append(cen)
+                if has_aff:
+                    ras_affs.append(aff)
             is_patho_list = [bool(s.get("is_patho", False)) for s in batch] if "is_patho" in batch[0] else None
-            ras_affs = [s["ras_aff"] for s in batch] if "ras_aff" in batch[0] else None
             sess_list = [int(s["sess_id"]) for s in batch] if "sess_id" in batch[0] else None
             tag_list = [int(s["mod_tag"]) for s in batch] if "mod_tag" in batch[0] else None
             norm_stats = torch.stack([torch.stack([m, st]) for m, st in nstats], dim=0)
