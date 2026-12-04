@@ -1,0 +1,150 @@
+# 1 h single-H100 native-spacing ViT-L seg recipe (0.8226 seg on brainmarks).
+name: vitl_nano
+notes: "1 h single-H100 native-spacing ViT-L seg recipe (DINOv3-L init + dense/xmod aux heads + 8mm->4mm)"
+output_dir: output
+
+# Data: modality-balanced sampling, pathology masking, and same-session cross-modality pairing
+train_filelist: src/nanobrain/config/fomo300k_images_qc.txt
+num_workers: 16
+prefetch_factor: 4
+prep_threads: 3
+clip_quantiles: [0.005, 0.995]
+subject_cap: 4.0
+modality_weights:
+  T1c: 0.21
+  FLAIR: 0.24
+  DWI: 0.24
+  T1w: 0.23
+  other: 0.08
+patho_upsample:
+  DWI: 2.5
+  FLAIR: 1.0
+  T1c: 1.0
+  T1w: 1.0
+  other: 1.0
+mask_patho_lesion: true
+xmod_session_pairs: true
+xmod_pair_prefs:
+  T1c: {T1w: 0.50, FLAIR: 0.50}
+  FLAIR: {T1w: 0.55, T1c: 0.45}
+  DWI: {b0: 0.75, FLAIR: 0.125, T2w: 0.125}
+  T1w: {FLAIR: 0.40, T1c: 0.25, T2w: 0.20, DWI: 0.15}
+  b0: {DWI: 1.0}
+patho_collections:
+  - PT035_Yale_Brain_Mets_Longitudinal
+  - PT003_CUNMET
+  - PT002_Nigerian_Clinical
+  - PT030_OpenNeuro/ds004884
+  - PT030_OpenNeuro/ds004717
+  - PT030_OpenNeuro/ds004910
+  - PT030_OpenNeuro/ds005003
+  - PT030_OpenNeuro/ds001226
+  - PT030_OpenNeuro/ds002080
+  - PT030_OpenNeuro/ds003495
+  - PT030_OpenNeuro/ds005849
+  - PT030_OpenNeuro/ds005602
+  - PT030_OpenNeuro/ds004199
+  - PT030_OpenNeuro/ds003999
+  - PT030_OpenNeuro/ds004498
+  - PT030_OpenNeuro/ds005597
+  - PT030_OpenNeuro/ds006248
+  - PT030_OpenNeuro/ds003848
+
+# Native patch_size=4 trained at 8 mm (0..70% wall), then 4 mm (70..100%)
+grid_size: [192, 240, 192]
+target_spacing: 1.0
+native: true
+patch_size: 4
+token_mm: 8
+num_visible: 512
+num_predict: 768
+num_samples: 2
+late_stage:
+  frac: 0.70
+  token_mm: 4
+  batch_size: 12
+  num_visible: 2048
+  num_predict: 512
+
+# Model (ViT-L) + dense sub-cell aux heads (level, bright/dark mirror, synthetic lesions, corruptions, xmod)
+model_kwargs:
+  depth: 24
+  embed_dim: 1024
+  num_heads: 16
+  decoder_depth: 4
+  decoder_embed_dim: 512
+  decoder_num_heads: 8
+  class_tokens: 0
+  drop_path_rate: 0.0
+  layer_scale: true
+  fuse_layers: [8, 16]
+  rope_3d: true
+  rope_min_wl_mm: 20.0
+  rope_max_wl_mm: 512.0
+  min_mask_frac: 0.05
+  level_weight: 0.5
+  level_thresholds: [0.25, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+  level_mirror: [1.0, 1.5, 2.0]
+  level_mirror_dark: [0.6, 1.2]
+  level_mirror_margin: 0.25
+  mirror_dice_weight: 0.025
+  tumor_prob: 0.65
+  tumor_count: [1, 5]
+  tumor_radius: [2.0, 42.0]
+  tumor_edge: [1.0, 10.0]
+  tumor_ring: 0.5
+  tumor_nodule: 0.25
+  tumor_small_mm: 8.0
+  tumor_neg_prob: 0.12
+  tumor_tissue_adhere_prob: 0.55
+  bilateral_distractor_prob: 0.15
+  lesion_mask_weight: 0.5
+  lesion_dice_weight: 0.03
+  lesion_fp_weight: 0.015
+  unified_weight: 0.4
+  unified_ratio: 0.25
+  xmod_reg_weight: 0.3
+  xmod_diff_weight: 0.5
+  xmod_diff_dice_weight: 0.05
+  xmod_min_iou: 0.85
+
+# Natural-image DINOv3-Large warm-start (blocks + norm + I3D-inflated patch_embed + L2-SP wd_to_init)
+natinit:
+  enabled: true
+  path: /data/mihir.neal/nanobrain_top/pretrained/timm_vit_large_patch16_dinov3.lvd1689m
+  embed: true
+  pos_scale: 0.2
+  block_lr_mult: 0.75
+  wd_to_init: true
+
+# Optimization (1 h single H100)
+batch_size: 32
+accum_iter: 1
+base_lr: 2e-3
+lr: null
+min_lr: 1e-6
+time_limit: 59.5
+time_schedule: true
+time_decay_frac: 0.2
+swa_frac: 0.2
+total_steps: 22500
+warmup_steps: 1500
+decay_steps: 0
+weight_decay: 0.05
+betas: [0.9, 0.95]
+clip_grad: 1.0
+fused_adamw: true
+optimizer: muon
+muon_lr_mult: 2.0
+muon_momentum: 0.95
+muon_fused: true
+
+amp: true
+amp_dtype: bfloat16
+fp8: true
+decoder_prune_last: true
+compile: true
+flash_attention_impl: FA3
+checkpoint_period: 100000000
+plot_period: 0
+seed: 1

@@ -1,9 +1,12 @@
 import argparse
 import datetime
+import functools
+import gc
 import json
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -14,27 +17,27 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import wandb
-from matplotlib import pyplot as plt
 from omegaconf import DictConfig, OmegaConf
 from torch import Tensor
 from torch.nn.attention import activate_flash_attention_impl, current_flash_attention_impl
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
-from torch.utils.flop_counter import FlopCounterMode
 
 import nanobrain.misc as misc
 from nanobrain.data import (
+    CrossModSessionPairSampler,
     Fomo300kDataset,
     InfiniteSampler,
-    brle_to_dense,
-    fit_to_shape,
-    normalize_values,
-    reorient_to_ras,
-    resample_to_spacing,
+    classify_mod_tags,
+    load_image_metadata,
+    make_batch_transform,
+    modality_cap_weights,
+    pathology_flags,
+    plan_batch,
+    session_ids,
 )
-from nanobrain.model import ViTMAE3D, patches_to_volume
+from nanobrain.model import ViTMAE3D
 from nanobrain.optim import CombinedOptimizer, Muon, is_muon_param
-from nanobrain.visualization import plot_mask_pred
 
 logger = logging.getLogger()
 
@@ -62,7 +65,6 @@ def main(args: DictConfig):
 
     if misc.is_main_process():
         output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "plots").mkdir(exist_ok=True)
         out_cfg_path = output_dir / "config.yaml"
         if out_cfg_path.exists():
             prev_cfg = OmegaConf.load(out_cfg_path)
@@ -108,21 +110,56 @@ def main(args: DictConfig):
 
     # model
     model = ViTMAE3D.from_config(args)
+    wd_init_refs = None
+    if args.get("natinit") and args.natinit.get("enabled"):
+        misc.load_pretrained(
+            model,
+            args.natinit.path,
+            embed=bool(args.natinit.get("embed", True)),
+            pos_scale=float(args.natinit.get("pos_scale", 1.0)),
+        )
+        if args.natinit.get("wd_to_init"):
+            wd_init_refs = {
+                n: p.detach().clone().to(device)
+                for n, p in model.named_parameters()
+                if n.startswith("blocks.") and p.ndim >= 2
+            }
     model.to(device)
     logger.info(f"model:\n{model}")
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"num params: {num_params / 1e6:.1f}M")
 
-    batch_flops = count_batch_flops(args, model, device)
+    model.decoder_prune_last = bool(args.get("decoder_prune_last", False))
+    batch_flops = misc.count_batch_flops(args, model, device)
     logger.info(f"flops per batch per gpu (fwd + bwd): {batch_flops / 1e12:.2f} TFLOP")
+
+    if args.get("fp8"):
+        for blk in model.blocks:
+            blk.attn.fp8 = True
+            blk.mlp.fp8 = True
+        logger.info(f"fp8 enabled on {len(model.blocks)} encoder blocks (rowwise e4m3 fprop, bf16 bwd)")
 
     model_without_ddp = model
     if args.distributed:
         model = DDP(model, broadcast_buffers=False)
 
     if args.compile:
-        # in place compile keeps the state dict keys
-        model.compile()
+        if args.get("native", False):
+            # compile static-shape encoder & decoder with CUDA graphs; NativeEmbed/NativeHead run per-spacing outside
+            ckw = {"mode": "reduce-overhead"}
+            if args.get("late_stage"):
+                ckw["dynamic"] = False
+            if model_without_ddp.fuse_layers:
+                model_without_ddp.encode_tokens_fuse = torch.compile(model_without_ddp.encode_tokens_fuse, **ckw)
+            else:
+                model_without_ddp.encode_tokens = torch.compile(model_without_ddp.encode_tokens, **ckw)
+            model_without_ddp.decode_features = torch.compile(model_without_ddp.decode_features, **ckw)
+            logger.info(
+                f"compiled {'encode_tokens_fuse' if model_without_ddp.fuse_layers else 'encode_tokens'} + decode_features ({ckw})"
+            )
+        else:
+            # in place compile keeps the state dict keys
+            model.compile()
 
     # optimizer
     # batch size counts sequences, following mae_st which scales by repeated samples
@@ -143,6 +180,52 @@ def main(args: DictConfig):
 
     dataset = Fomo300kDataset(DATA_ROOT / "fomo300k", args.train_filelist)
     logger.info(f"train dataset: {len(dataset)} images")
+
+    sample_weights = None
+    use_xmod_pairs = bool(args.get("xmod_session_pairs", False))
+    use_xmod_heads = any(
+        float(args.model_kwargs.get(k, 0.0) or 0.0) > 0.0
+        for k in ("xmod_reg_weight", "xmod_diff_weight", "xmod_diff_dice_weight")
+    )
+    if args.get("modality_weights") or args.get("mask_patho_lesion") or use_xmod_pairs or use_xmod_heads:
+        meta = load_image_metadata(DATA_ROOT / "fomo300k", dataset.paths)
+        patho_flags = None
+        raw_pu = args.get("patho_upsample", 1.0)
+        patho_upsample = (
+            OmegaConf.to_container(raw_pu, resolve=True)
+            if isinstance(raw_pu, DictConfig)
+            else raw_pu
+        )
+        has_pu = (
+            any(float(v) != 1.0 for v in patho_upsample.values())
+            if isinstance(patho_upsample, dict)
+            else float(patho_upsample or 1.0) != 1.0
+        )
+        if args.get("mask_patho_lesion") or has_pu:
+            pcols = OmegaConf.to_container(args.get("patho_collections"), resolve=True) if args.get("patho_collections") else None
+            patho_flags = pathology_flags(meta, pcols)
+            if args.get("mask_patho_lesion"):
+                dataset.patho_flags = patho_flags
+            logger.info(f"patho_flags: {int(patho_flags.sum())} / {len(dataset)} pathology scans (mask_lesion={bool(args.get('mask_patho_lesion'))}, upsample={patho_upsample})")
+        if args.get("modality_weights"):
+            mw = OmegaConf.to_container(args.modality_weights, resolve=True)
+            sample_weights, _ = modality_cap_weights(
+                meta,
+                mw,
+                cap=float(args.get("subject_cap", 4.0)),
+                patho_flags=patho_flags,
+                patho_upsample=patho_upsample,
+            )
+            logger.info(f"modality_weights enabled: {mw}")
+        if use_xmod_pairs or use_xmod_heads:
+            dataset.sess_ids = session_ids(dataset.paths)
+            dataset.mod_tags = classify_mod_tags(meta)
+            logger.info(
+                f"xmod_phys: {int(dataset.sess_ids.max()) + 1} sessions, "
+                f"T1w={(dataset.mod_tags == 0).sum()} T1c={(dataset.mod_tags == 1).sum()} "
+                f"FLAIR={(dataset.mod_tags == 2).sum()} DWI={(dataset.mod_tags == 3).sum()} "
+                f"b0={(dataset.mod_tags == 4).sum()} T2w={(dataset.mod_tags == 5).sum()}"
+            )
 
     if args.epochs:
         # schedule in epochs: the step counts follow from the dataset size and the global batch
@@ -169,26 +252,53 @@ def main(args: DictConfig):
     # load checkpoint/resume training
     start_step, prev_wall_time = misc.load_model(args, model_without_ddp, optimizer, loss_scaler)
 
-    # data loader. one endless pass over shuffled epochs, resumed at the next unseen image
-    sampler = InfiniteSampler(
-        len(dataset),
-        seed=args.seed,
-        start=start_step * args.accum_iter * args.batch_size * world_size,
-        rank=rank,
-        world_size=world_size,
+    collate = functools.partial(
+        plan_batch,
+        target_spacing=args.target_spacing,
+        clip_quantiles=tuple(args.clip_quantiles),
+        concat=bool(args.get("native", False)),
     )
-    train_loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        sampler=sampler,
-        num_workers=args.num_workers,
-        collate_fn=list,  # no collate, variable shapes
-        pin_memory=True,
-        drop_last=True,
-        prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
-        worker_init_fn=ignore_sigterm,
+
+    xmod_pair_prefs = (
+        OmegaConf.to_container(args.xmod_pair_prefs, resolve=True)
+        if args.get("xmod_pair_prefs")
+        else None
     )
-    batch_transform = make_batch_transform(args)
+
+    def build_loader(batch_size: int, start_img: int) -> DataLoader:
+        sampler = InfiniteSampler(
+            len(dataset),
+            seed=args.seed,
+            start=start_img // 2 if use_xmod_pairs else start_img,
+            rank=rank,
+            world_size=world_size,
+            weights=sample_weights,
+        )
+        if use_xmod_pairs:
+            assert batch_size % 2 == 0 and world_size == 1, "xmod_session_pairs requires even batch_size and single GPU"
+            sampler = CrossModSessionPairSampler(
+                sampler, dataset.sess_ids, dataset.mod_tags, seed=args.seed, pair_prefs=xmod_pair_prefs
+            )
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate,
+            pin_memory=True,
+            drop_last=True,
+            prefetch_factor=args.prefetch_factor if args.num_workers > 0 else None,
+            worker_init_fn=ignore_sigterm,
+        )
+
+    train_loader = build_loader(args.batch_size, start_step * args.accum_iter * args.batch_size * world_size)
+    batch_transform = make_batch_transform(
+        args,
+        model_without_ddp,
+        token_mm=args.get("token_mm"),
+        num_visible=args.num_visible,
+        num_predict=args.num_predict,
+    )
 
     # on SIGTERM (e.g. preemption) finish the current step, save and exit. resumes when relaunched
     stop_event = threading.Event()
@@ -199,6 +309,7 @@ def main(args: DictConfig):
         model,
         model_without_ddp,
         train_loader,
+        build_loader,
         batch_transform,
         optimizer,
         loss_scaler,
@@ -209,6 +320,7 @@ def main(args: DictConfig):
         device,
         batch_flops,
         stop_event,
+        wd_init_refs=wd_init_refs,
     )
 
     if args.distributed:
@@ -252,6 +364,7 @@ def train(
     model: nn.Module,
     model_without_ddp: nn.Module,
     data_loader: Iterable,
+    build_loader: Callable,
     batch_transform: Callable,
     optimizer: torch.optim.Optimizer,
     loss_scaler: torch.GradScaler | None,
@@ -262,6 +375,7 @@ def train(
     device: torch.device,
     batch_flops: float,
     stop_event: threading.Event,
+    wd_init_refs: dict[str, Tensor] | None = None,
 ) -> dict:
     model.train()
 
@@ -297,13 +411,59 @@ def train(
     log_path = output_dir / "log.json"
     # time limit on wall time from the start of main, summed over restarts
     time_limit = args.time_limit * 60 if args.time_limit else float("inf")
+    time_schedule = bool(args.get("time_schedule")) and np.isfinite(time_limit)
+    time_decay_frac = float(args.get("time_decay_frac", 0.2))
+    late_cfg = args.get("late_stage")
+    cur_token_mm = args.get("token_mm")
+    cur_nv, cur_np = args.num_visible, args.num_predict
+    cur_bs = args.batch_size
+    late_switched = False
+    images_seen = start_step * args.accum_iter * args.batch_size * misc.get_world_size()
+    wd_init_mult = (
+        float(args.muon_lr_mult) * float(args.natinit.get("block_lr_mult", 1.0)) * float(args.weight_decay)
+        if wd_init_refs
+        else 0.0
+    )
+    wd_init_params = (
+        [(p, wd_init_refs[n]) for n, p in model_without_ddp.named_parameters() if n in wd_init_refs]
+        if wd_init_refs
+        else []
+    )
+    wd_ps = [p for p, _ in wd_init_params]
+    wd_w0s = [w0 for _, w0 in wd_init_params]
+    swa_frac = float(args.get("swa_frac", 0.0))
+    swa_sum: dict[str, Tensor] | None = None
+    swa_n = 0
+
     step = start_step
     done = False
-
     optimizer.zero_grad()
 
+    prep_threads = int(args.get("prep_threads", 0)) if device.type == "cuda" else 0
+    if prep_threads > 0:
+        sys.setswitchinterval(0.001)
+    cur_transform = batch_transform
+
+    def wrap_loader(loader, transform_fn):
+        if prep_threads > 0:
+            return misc.prep_thread(loader, transform_fn, device, num_threads=prep_threads)
+        return iter(loader)
+
+    loader_iter = wrap_loader(data_loader, cur_transform)
+    if args.get("gc_freeze", True):
+        gc.collect()
+        gc.freeze()
+
+    def iter_batches():
+        try:
+            while True:
+                yield next(loader_iter)
+        finally:
+            if hasattr(loader_iter, "close"):
+                loader_iter.close()
+
     batches = metric_logger.log_every(
-        data_loader,
+        iter_batches(),
         print_freq_batches,
         "Train:",
         total_steps=num_batches,
@@ -312,26 +472,32 @@ def train(
     for batch_idx, batch in enumerate(batches, start=start_batch):
         need_update = (batch_idx + 1) % args.accum_iter == 0
         log_step = (batch_idx + 1) % print_freq_batches == 0
-        lr = float(lr_schedule[step])
+        wall_now = prev_wall_time + time.monotonic() - start_time
+        if time_schedule:
+            if step < args.warmup_steps:
+                lr = args.lr * (step / max(args.warmup_steps, 1))
+            else:
+                frac = wall_now / time_limit
+                decay_start = 1.0 - time_decay_frac
+                if frac >= decay_start:
+                    t = min((frac - decay_start) / max(time_decay_frac, 1e-6), 1.0)
+                    lr = args.lr + t * (args.min_lr - args.lr)
+                else:
+                    lr = args.lr
+        else:
+            lr = float(lr_schedule[min(step, len(lr_schedule) - 1)])
         if need_update:
             misc.update_lr(optimizer.param_groups, lr)
 
-        batch = misc.send_data(batch, device)
-
-        # run volume processing on gpu, not cpu workers, ~25x faster
-        batch = batch_transform(batch)
-        images = batch["image"]
-        masks = batch["mask"]
+        if prep_threads == 0:
+            batch = misc.send_data(batch, device)
+            # run volume processing on gpu, not cpu workers, ~25x faster
+            batch = cur_transform(batch)
 
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.amp):
-            loss = model(
-                images,
-                masks,
-                num_visible=args.num_visible,
-                num_predict=args.num_predict,
-                num_samples=args.num_samples,
-                with_state=False,
-            )
+            loss = model(tokens=batch["tokens"])
+            n_imgs = int(batch["tokens"]["B"])
+        images_seen += n_imgs * misc.get_world_size()
 
         loss_for_log = loss.detach()
         torch._assert_async(torch.isfinite(loss_for_log), "non-finite loss")
@@ -343,6 +509,9 @@ def train(
             need_update=need_update,
             max_norm=args.clip_grad,
         )
+        if need_update and wd_ps:
+            with torch.no_grad():
+                torch._foreach_add_(wd_ps, wd_w0s, alpha=lr * wd_init_mult)
 
         # log tensors without syncing, values are only read on log steps
         metric_logger.update(loss=loss_for_log)
@@ -371,7 +540,51 @@ def train(
             continue
         step += 1
         wall_time = prev_wall_time + time.monotonic() - start_time
-        done = step == total_steps or wall_time >= time_limit
+        if swa_frac > 0.0 and np.isfinite(time_limit) and (wall_time / time_limit) >= (1.0 - swa_frac):
+            if step % 10 == 0:
+                with torch.no_grad():
+                    if swa_sum is None:
+                        swa_sum = {k: v.detach().float().cpu().clone() for k, v in model_without_ddp.state_dict().items()}
+                    else:
+                        for k, v in model_without_ddp.state_dict().items():
+                            swa_sum[k].add_(v.detach().float().cpu())
+                    swa_n += 1
+        if late_cfg and not late_switched and (wall_time / time_limit) >= float(late_cfg.frac):
+            late_switched = True
+            cur_token_mm = int(late_cfg.token_mm)
+            cur_nv = int(late_cfg.num_visible)
+            cur_np = int(late_cfg.num_predict)
+            cur_bs = int(late_cfg.batch_size)
+            if hasattr(loader_iter, "close"):
+                loader_iter.close()
+            mem_msg = ""
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+                if args.compile and args.get("native", False):
+                    torch.compiler.reset()
+                if args.get("gc_freeze", True):
+                    gc.unfreeze()
+                gc.collect()
+                torch.cuda.empty_cache()
+                if args.get("gc_freeze", True):
+                    gc.freeze()
+                mem_msg = (
+                    f" (gpu alloc {torch.cuda.memory_allocated(device) / 1e6:.0f} MB, "
+                    f"resv {torch.cuda.memory_reserved(device) / 1e6:.0f} MB)"
+                )
+            cur_transform = make_batch_transform(
+                args,
+                model_without_ddp,
+                token_mm=cur_token_mm,
+                num_visible=cur_nv,
+                num_predict=cur_np,
+            )
+            loader_iter = wrap_loader(build_loader(cur_bs, images_seen), cur_transform)
+            logger.info(
+                f"late_stage switch at step {step} ({wall_time / 60:.1f} min): "
+                f"token_mm={cur_token_mm}, bs={cur_bs}, nv={cur_nv}, np={cur_np}{mem_msg}"
+            )
+        done = (not time_schedule and step == total_steps) or wall_time >= time_limit
         is_last = done or stop_event.is_set()
         if args.distributed:
             # every rank stops with rank 0, else the others hang in the next all-reduce
@@ -379,25 +592,19 @@ def train(
             dist.broadcast(flags, src=0)
             done, is_last = (bool(f) for f in flags.tolist())
 
-        # plot a few images from the current batch
-        num_examples = args.plot_nrow * args.plot_ncol
-        # not on stop by signal, just save and exit
-        is_plot_step = args.plot_period and (step % args.plot_period == 0 or done)
-        if num_examples and is_plot_step and misc.is_main_process():
-            plot_paths = plot_examples(
-                args, model_without_ddp, images, masks, step, amp_dtype, device
-            )
-            if args.wandb:
-                wandb.log(
-                    {f"train/{name}": wandb.Image(str(path)) for name, path in plot_paths.items()},
-                    step=step,
-                )
-
         is_save_step = step % args.checkpoint_period == 0 or step in (args.checkpoint_steps or [])
         if is_save_step or is_last:
+            if is_last and swa_sum is not None and swa_n > 0:
+                with torch.no_grad():
+                    cur_sd = model_without_ddp.state_dict()
+                    avg_sd = {k: (v / swa_n).to(device=cur_sd[k].device, dtype=cur_sd[k].dtype) for k, v in swa_sum.items()}
+                    model_without_ddp.load_state_dict(avg_sd)
+                logger.info(f"loaded SWA averaged weights ({swa_n} snapshots)")
             misc.save_model(args, step, model_without_ddp, optimizer, loss_scaler, wall_time)
 
         if is_last:
+            if hasattr(loader_iter, "close"):
+                loader_iter.close()
             break
 
     logger.info(f"Averaged stats: {metric_logger}")
@@ -412,6 +619,11 @@ def train(
 def make_optimizer(args: DictConfig, model: nn.Module):
     # cast or else it corrupts the checkpoint
     betas = tuple(args.betas) if args.betas is not None else None
+    block_lr_mult = (
+        float(args.natinit.get("block_lr_mult", 1.0))
+        if (args.get("natinit") and args.natinit.get("enabled"))
+        else 1.0
+    )
     if args.optimizer == "adamw":
         param_groups = misc.get_param_groups(model)
         misc.update_lr(param_groups, args.lr)
@@ -424,16 +636,20 @@ def make_optimizer(args: DictConfig, model: nn.Module):
         for n, p in model.named_parameters()
         if is_muon_param(n, p, args.muon_encoder_only, args.muon_decoder_only, args.muon_all_matrices)
     ]
-    logger.info(f"muon params: {len(muon_names)} matrices")
+    logger.info(f"muon params: {len(muon_names)} matrices (enc block_lr_mult={block_lr_mult})")
     adamw_groups = misc.get_param_groups(model, skip_names=set(muon_names))
     params = dict(model.named_parameters())
-    muon_groups = [
-        {
-            "params": [params[n] for n in muon_names],
-            "lr_multiplier": args.muon_lr_mult,
-            "wd_multiplier": 1.0,
-        }
-    ]
+    enc_muon = [params[n] for n in muon_names if n.startswith("blocks.")]
+    other_muon = [params[n] for n in muon_names if not n.startswith("blocks.")]
+    muon_groups = []
+    if enc_muon:
+        muon_groups.append(
+            {"params": enc_muon, "lr_multiplier": args.muon_lr_mult * block_lr_mult, "wd_multiplier": 1.0}
+        )
+    if other_muon:
+        muon_groups.append(
+            {"params": other_muon, "lr_multiplier": args.muon_lr_mult, "wd_multiplier": 1.0}
+        )
     for groups in (adamw_groups, muon_groups):
         misc.update_lr(groups, args.lr)
         misc.update_wd(groups, args.weight_decay)
@@ -457,130 +673,6 @@ def make_lr_schedule(
     stable = np.full(total_steps - warmup_steps - decay_steps, lr)
     decay = np.linspace(lr, min_lr, decay_steps)
     return np.concatenate([warmup, stable, decay])
-
-
-def make_batch_transform(args: DictConfig):
-    def fn(batch: list[dict[str, Tensor]]) -> dict[str, Tensor]:
-        batch = [
-            sample_transform(
-                sample,
-                target_spacing=args.target_spacing,
-                grid_size=tuple(args.grid_size),
-                clip_quantiles=tuple(args.clip_quantiles),
-            )
-            for sample in batch
-        ]
-        images = torch.stack([sample["image"] for sample in batch])
-        masks = torch.stack([sample["mask"] for sample in batch])
-        return {"image": images, "mask": masks}
-
-    return fn
-
-
-def sample_transform(
-    sample: dict[str, Tensor],
-    *,
-    target_spacing: float = 1.0,
-    grid_size: tuple[int, int, int] = (192, 240, 192),
-    clip_quantiles: tuple[float, float] = (0.005, 0.995),
-) -> dict[str, Tensor]:
-    # pretraining preprocessing, on gpu. eval preprocessing is ViTMAE3D.transform_cuda, keep in sync
-    values = sample["values"].float() * sample["scale"]
-    values = normalize_values(values, clip_quantiles)
-    mask = brle_to_dense(sample["mask_rle"], shape=sample["shape"])
-    image = values.new_zeros(mask.shape).masked_scatter_(mask, values)
-    image, mask, affine = reorient_to_ras(image, mask, sample["affine"])
-    image, mask, affine = resample_to_spacing(image, mask, affine, target_spacing)
-    image, mask, affine = fit_to_shape(image, mask, affine, grid_size)
-    return {"image": image, "mask": mask, "affine": affine}
-
-
-def count_batch_flops(args: DictConfig, model: nn.Module, device: torch.device) -> float:
-    # fwd + bwd flops of one training batch, on dummy images where every patch is in the mask
-    amp_dtype = getattr(torch, args.amp_dtype)
-    images = torch.zeros(args.batch_size, *args.grid_size, device=device)
-    masks = torch.ones(args.batch_size, *args.grid_size, device=device)
-    flop_counter = FlopCounterMode(display=False)
-    with flop_counter:
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.amp):
-            loss = model(
-                images,
-                masks,
-                num_visible=args.num_visible,
-                num_predict=args.num_predict,
-                num_samples=args.num_samples,
-                with_state=False,
-            )
-        loss.backward()
-    model.zero_grad(set_to_none=True)
-    return flop_counter.get_total_flops()
-
-
-def plot_examples(
-    args: DictConfig,
-    model: nn.Module,
-    images: Tensor,
-    masks: Tensor,
-    step: int,
-    amp_dtype: torch.dtype,
-    device: torch.device,
-) -> dict[str, Path]:
-    num_examples = args.plot_nrow * args.plot_ncol
-    images = images[:num_examples]
-    masks = masks[:num_examples]
-
-    model.eval()
-    # eager, the plot shapes differ from training and compiling them isn't worth it
-    with (
-        torch.no_grad(),
-        torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.amp),
-        torch.compiler.set_stance("force_eager"),
-    ):
-        _, state = model(
-            images,
-            masks,
-            num_visible=args.num_visible,
-            num_predict=args.plot_num_predict,
-            num_samples=1,
-        )
-    model.train()
-
-    grid_size = tuple(args.grid_size)
-    patch_size = args.patch_size
-    vis_ids = state["vis_ids"]
-    target_ids = state["target_ids"]
-    pred = patches_to_volume(state["pred_patches"].float(), target_ids, grid_size, patch_size)
-    visible_mask = patches_to_volume(
-        torch.ones_like(state["vis_patches"]), vis_ids, grid_size, patch_size
-    )
-    pred_mask = patches_to_volume(
-        torch.ones_like(state["target_patches"]), target_ids, grid_size, patch_size
-    )
-
-    images = images.float().cpu().numpy()
-    masks = masks.cpu().numpy()
-    pred = pred.cpu().numpy()
-    visible_mask = visible_mask.cpu().numpy()
-    pred_mask = pred_mask.cpu().numpy()
-
-    plot_dir = Path(args.output_dir) / "plots"
-    plot_paths = {}
-    for view in ["sag", "cor", "ax"]:
-        fig = plot_mask_pred(
-            images,
-            pred,
-            visible_mask,
-            pred_mask=pred_mask,
-            img_mask=masks,
-            view=view,
-            nrow=args.plot_nrow,
-            ncol=args.plot_ncol,
-        )
-        path = plot_dir / f"mae_{view}_{step:07d}.png"
-        fig.savefig(path)
-        plt.close(fig)
-        plot_paths[f"mae_{view}"] = path
-    return plot_paths
 
 
 if __name__ == "__main__":
