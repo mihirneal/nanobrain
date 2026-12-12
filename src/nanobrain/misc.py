@@ -7,25 +7,30 @@
 # dino: https://github.com/facebookresearch/dino/blob/main/utils.py
 
 import datetime
+import itertools
 import logging
 import os
+import queue
 import random
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from collections import defaultdict, deque
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from torch import Tensor
 from torch.amp import GradScaler
 from torch.optim import Optimizer
+from torch.utils.flop_counter import FlopCounterMode
 
 # optional, only used for gpu power in ThroughputMeter
 try:
@@ -353,6 +358,93 @@ def load_model(args, model_without_ddp, optimizer, loss_scaler) -> tuple[int, fl
     return start_step, wall_time
 
 
+def load_pretrained(model: nn.Module, path: str | Path, embed: bool = True, pos_scale: float = 1.0) -> None:
+    """Warm-start 3D ViT encoder blocks, final norm, and I3D-inflated patch_embed from HF ViT-MAE or timm DINOv2/DINOv3."""
+    from safetensors.torch import load_file
+
+    ckpt_path = Path(path)
+    sd = load_file(str(ckpt_path / "model.safetensors" if ckpt_path.is_dir() else ckpt_path))
+    is_mae = "vit.encoder.layer.0.attention.attention.query.weight" in sd
+    family = "mae" if is_mae else ("dinov3" if "blocks.0.gamma_1" in sd else "dinov2")
+    with torch.no_grad():
+        for ii, blk in enumerate(model.blocks):
+            if is_mae:
+                p = f"vit.encoder.layer.{ii}."
+                blk.norm1.weight.copy_(sd[p + "layernorm_before.weight"])
+                blk.norm1.bias.copy_(sd[p + "layernorm_before.bias"])
+                blk.norm2.weight.copy_(sd[p + "layernorm_after.weight"])
+                blk.norm2.bias.copy_(sd[p + "layernorm_after.bias"])
+                for dst_name, src_name in (("q", "query"), ("k", "key"), ("v", "value")):
+                    lin = getattr(blk.attn, dst_name)
+                    lin.weight.copy_(sd[p + f"attention.attention.{src_name}.weight"])
+                    if lin.bias is not None:
+                        lin.bias.copy_(sd[p + f"attention.attention.{src_name}.bias"])
+                blk.attn.proj.weight.copy_(sd[p + "attention.output.dense.weight"])
+                if blk.attn.proj.bias is not None:
+                    blk.attn.proj.bias.copy_(sd[p + "attention.output.dense.bias"])
+                blk.mlp.fc1.weight.copy_(sd[p + "intermediate.dense.weight"])
+                blk.mlp.fc1.bias.copy_(sd[p + "intermediate.dense.bias"])
+                blk.mlp.fc2.weight.copy_(sd[p + "output.dense.weight"])
+                blk.mlp.fc2.bias.copy_(sd[p + "output.dense.bias"])
+            else:
+                p = f"blocks.{ii}."
+                blk.norm1.weight.copy_(sd[p + "norm1.weight"])
+                blk.norm1.bias.copy_(sd[p + "norm1.bias"])
+                blk.norm2.weight.copy_(sd[p + "norm2.weight"])
+                blk.norm2.bias.copy_(sd[p + "norm2.bias"])
+                q, k, v = sd[p + "attn.qkv.weight"].chunk(3, dim=0)
+                if p + "attn.qkv.bias" in sd:
+                    qb, kb, vb = sd[p + "attn.qkv.bias"].chunk(3, dim=0)
+                else:
+                    qb = kb = vb = torch.zeros(q.shape[0], dtype=q.dtype)
+                for lin, w, b in ((blk.attn.q, q, qb), (blk.attn.k, k, kb), (blk.attn.v, v, vb)):
+                    lin.weight.copy_(w)
+                    if lin.bias is not None:
+                        lin.bias.copy_(b)
+                g1 = sd.get(p + "ls1.gamma", sd.get(p + "gamma_1"))
+                g2 = sd.get(p + "ls2.gamma", sd.get(p + "gamma_2"))
+                pw, pb = sd[p + "attn.proj.weight"], sd[p + "attn.proj.bias"]
+                f2w, f2b = sd[p + "mlp.fc2.weight"], sd[p + "mlp.fc2.bias"]
+                if blk.gamma_1 is not None:
+                    if g1 is not None:
+                        blk.gamma_1.copy_(g1)
+                elif g1 is not None:
+                    pw, pb = pw * g1[:, None], pb * g1
+                if blk.gamma_2 is not None:
+                    if g2 is not None:
+                        blk.gamma_2.copy_(g2)
+                elif g2 is not None:
+                    f2w, f2b = f2w * g2[:, None], f2b * g2
+                blk.attn.proj.weight.copy_(pw)
+                if blk.attn.proj.bias is not None:
+                    blk.attn.proj.bias.copy_(pb)
+                blk.mlp.fc1.weight.copy_(sd[p + "mlp.fc1.weight"])
+                blk.mlp.fc1.bias.copy_(sd[p + "mlp.fc1.bias"])
+                blk.mlp.fc2.weight.copy_(f2w)
+                blk.mlp.fc2.bias.copy_(f2b)
+        nprefix = "vit.layernorm." if is_mae else "norm."
+        model.norm.weight.copy_(sd[nprefix + "weight"])
+        model.norm.bias.copy_(sd[nprefix + "bias"])
+        if embed:
+            pprefix = "vit.embeddings.patch_embeddings.projection." if is_mae else "patch_embed.proj."
+            w2d = sd[pprefix + "weight"]
+            ps = model.patch_size[0]
+            k = w2d.shape[-1]
+            w = F.adaptive_avg_pool2d(w2d.float().sum(dim=1, keepdim=True), (ps, ps)) * (k * k) / (ps * ps)
+            w3d = w[:, 0, :, :, None].expand(model.embed_dim, ps, ps, ps) / ps
+            model.patch_embed.weight.copy_(w3d.reshape(model.embed_dim, -1))
+            if model.patch_embed.bias is not None and (pprefix + "bias") in sd:
+                model.patch_embed.bias.copy_(sd[pprefix + "bias"])
+        if pos_scale != 1.0:
+            for wt in (model.pos_embed.weight_x, model.pos_embed.weight_y, model.pos_embed.weight_z):
+                wt.mul_(pos_scale)
+    keep_ls = any(b.gamma_1 is not None for b in model.blocks)
+    logger.info(
+        f"loaded natural-image {family} init from {ckpt_path} "
+        f"({len(model.blocks)} blocks, embed={embed}, pos_scale={pos_scale}, keep_ls={keep_ls})"
+    )
+
+
 # optimization utils
 
 
@@ -508,7 +600,115 @@ def pre_send_to_cuda_wrapper(generator, batch_transform=None, device=None):
         yield data
 
 
+def prep_thread(
+    loader: Iterable, batch_transform: Callable, device: torch.device, num_threads: int = 2, depth: int = 1
+):
+    """Overlap H2D transfer, GPU volume prep, and synthetic lesion pasting on side CUDA streams."""
+    it = iter(loader)
+    turn = threading.Condition()
+    state = {"next": 0}
+    queues = [queue.Queue(maxsize=depth) for _ in range(num_threads)]
+    stop = threading.Event()
+
+    def put(q: queue.Queue, item):
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.5)
+                return
+            except queue.Full:
+                pass
+
+    def run(k: int):
+        stream = torch.cuda.Stream(device)
+        try:
+            with torch.cuda.device(device), torch.cuda.stream(stream):
+                for index in itertools.count(k, num_threads):
+                    with turn:
+                        turn.wait_for(lambda: state["next"] == index or stop.is_set())
+                        if stop.is_set():
+                            return
+                        batch = next(it, None)
+                        state["next"] += 1
+                        turn.notify_all()
+                    if batch is None:
+                        put(queues[k], None)
+                        return
+                    batch = batch_transform(send_data(batch, device=device))
+                    event = torch.cuda.Event()
+                    event.record(stream)
+                    put(queues[k], (batch, event))
+        except BaseException as e:  # noqa: BLE001
+            put(queues[k], e)
+
+    threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(num_threads)]
+    for t in threads:
+        t.start()
+    try:
+        main_stream = torch.cuda.current_stream(device)
+        for index in itertools.count():
+            item = queues[index % num_threads].get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            batch, event = item
+            main_stream.wait_event(event)
+            record_stream(batch, main_stream)
+            yield batch
+    finally:
+        stop.set()
+        with turn:
+            turn.notify_all()
+        for q in queues:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+
 # other misc utils
+
+
+def count_batch_flops(args: DictConfig, model: nn.Module, device: torch.device) -> float:
+    """Measure fwd + bwd FLOPs of one training batch on dummy tokens."""
+    amp_dtype = getattr(torch, args.amp_dtype)
+    B, R = args.batch_size, args.batch_size * args.num_samples
+    p = args.patch_size
+    vis_coord = torch.zeros(R, args.num_visible, 3, device=device, dtype=torch.int64)
+    target_coord = torch.zeros(R, args.num_predict, 3, device=device, dtype=torch.int64)
+    if args.get("native", False):
+        tokens = {
+            "B": B,
+            "native_groups": [
+                {
+                    "spacing": (1.0, 1.0, 1.0),
+                    "patch": (p, p, p),
+                    "n_rows": R,
+                    "vis_tok": torch.zeros(R, args.num_visible, p**3, device=device),
+                    "tgt_tok": torch.zeros(R, args.num_predict, p**3, device=device),
+                    "tgt_msk": torch.ones(R, args.num_predict, p**3, device=device),
+                }
+            ],
+            "vis_coord": vis_coord,
+            "target_coord": target_coord,
+        }
+    else:
+        tokens = {
+            "B": B,
+            "vis_patches": torch.zeros(R, args.num_visible, p**3, device=device),
+            "target_patches": torch.zeros(R, args.num_predict, p**3, device=device),
+            "target_mask_patches": torch.ones(R, args.num_predict, p**3, device=device),
+            "vis_coord": vis_coord,
+            "target_coord": target_coord,
+        }
+    flop_counter = FlopCounterMode(display=False)
+    with flop_counter:
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=args.amp):
+            loss = model(tokens=tokens)
+        loss.backward()
+    model.zero_grad(set_to_none=True)
+    return flop_counter.get_total_flops()
 
 
 class ThroughputMeter:
